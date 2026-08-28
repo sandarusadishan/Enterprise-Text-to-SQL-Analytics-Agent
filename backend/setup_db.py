@@ -1,7 +1,61 @@
 import sqlite3
+import sys
+
+# Force standard output to UTF-8 to prevent charmap UnicodeEncodeError on Windows
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8')
+if hasattr(sys.stderr, 'reconfigure'):
+    sys.stderr.reconfigure(encoding='utf-8')
+
+def migrate_orders_table(conn):
+    """Checks if the orders table supports ON DELETE CASCADE and migrates it if not"""
+    cursor = conn.cursor()
+    # Check if orders table exists
+    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='orders'")
+    if not cursor.fetchone():
+        return
+        
+    cursor.execute("PRAGMA foreign_key_list(orders)")
+    fk_list = cursor.fetchall()
+    needs_migration = True
+    for fk in fk_list:
+        # fk structure: (id, seq, table, from, to, on_update, on_delete, match)
+        parent_table = fk[2]
+        from_col = fk[3]
+        on_delete = fk[6]
+        if parent_table == 'customers' and from_col == 'customer_id' and on_delete == 'CASCADE':
+            needs_migration = False
+            break
+            
+    if needs_migration:
+        print("[Migration] Recreating 'orders' table to add ON DELETE CASCADE...")
+        # Disable foreign keys temporarily during schema change
+        cursor.execute("PRAGMA foreign_keys = OFF;")
+        cursor.execute("ALTER TABLE orders RENAME TO orders_old;")
+        cursor.execute('''
+        CREATE TABLE orders (
+            order_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            customer_id INTEGER,
+            product_id INTEGER,
+            quantity INTEGER,
+            total_amount REAL,
+            order_date DATE,
+            FOREIGN KEY(customer_id) REFERENCES customers(customer_id) ON DELETE CASCADE,
+            FOREIGN KEY(product_id) REFERENCES products(product_id) ON DELETE CASCADE
+        )
+        ''')
+        cursor.execute('''
+        INSERT INTO orders (order_id, customer_id, product_id, quantity, total_amount, order_date)
+        SELECT order_id, customer_id, product_id, quantity, total_amount, order_date FROM orders_old;
+        ''')
+        cursor.execute("DROP TABLE orders_old;")
+        cursor.execute("PRAGMA foreign_keys = ON;")
+        print("[Migration] Migration complete!")
 
 # Database එක සාදා connection එක Open කරගැනීම
 conn = sqlite3.connect("company_sales.db")
+migrate_orders_table(conn)
+
 cursor = conn.cursor()
 
 # 1. Customers Table
@@ -33,8 +87,8 @@ CREATE TABLE IF NOT EXISTS orders (
     quantity INTEGER,
     total_amount REAL,
     order_date DATE,
-    FOREIGN KEY(customer_id) REFERENCES customers(customer_id),
-    FOREIGN KEY(product_id) REFERENCES products(product_id)
+    FOREIGN KEY(customer_id) REFERENCES customers(customer_id) ON DELETE CASCADE,
+    FOREIGN KEY(product_id) REFERENCES products(product_id) ON DELETE CASCADE
 )
 ''')
 
@@ -71,4 +125,4 @@ if cursor.fetchone()[0] == 0:
 
 conn.commit()
 conn.close()
-print("✅ Database 'company_sales.db' created and populated with sample data successfully!")
+print("Database 'company_sales.db' created and populated with sample data successfully!")

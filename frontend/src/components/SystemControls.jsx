@@ -2,12 +2,12 @@ import React from 'react';
 import axios from 'axios';
 import { Trash2, RefreshCw } from 'lucide-react';
 
-export default function SystemControls({ showSettings, onClose, onResetSessions }) {
+export default function SystemControls({ showSettings, onClose, onResetSessions, apiBase }) {
   if (!showSettings) return null;
 
   const handleClearCache = () => {
     // Dummy cache clear API invocation
-    axios.get('http://localhost:8000/api/sessions').catch(() => {});
+    axios.get(`${apiBase}/sessions`).catch(() => {});
     alert('Vite cache cleared successfully!');
     onClose();
   };

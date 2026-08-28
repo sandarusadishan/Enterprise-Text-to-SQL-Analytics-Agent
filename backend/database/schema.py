@@ -85,6 +85,7 @@ def save_query_history(question: str, sql_query: str or None, insights: str or N
         conn.close()
     except Exception as e:
         print(f"Error saving query history: {e}")
+        raise e
 def get_all_history() -> list:
     """Fetches all query logs sorted by timestamp descending (legacy)"""
     try:
@@ -97,7 +98,7 @@ def get_all_history() -> list:
         return [dict(zip(columns, row)) for row in rows]
     except Exception as e:
         print(f"Error fetching query history: {e}")
-        return []
+        raise e
 
 def delete_query_history(record_id: int):
     """Deletes a query log from query_history table"""
@@ -109,6 +110,7 @@ def delete_query_history(record_id: int):
         conn.close()
     except Exception as e:
         print(f"Error deleting query history: {e}")
+        raise e
 # New Multi-Session Chat Helpers
 def create_session(session_id: str, session_name: str):
     """Creates a new chat session"""
@@ -123,6 +125,7 @@ def create_session(session_id: str, session_name: str):
         conn.close()
     except Exception as e:
         print(f"Error creating session: {e}")
+        raise e
 
 def get_all_sessions() -> list:
     """Fetches all sessions sorted by created_at DESC"""
@@ -136,7 +139,7 @@ def get_all_sessions() -> list:
         return [dict(zip(columns, row)) for row in rows]
     except Exception as e:
         print(f"Error fetching sessions: {e}")
-        return []
+        raise e
 
 def rename_session(session_id: str, new_name: str):
     """Renames an existing session"""
@@ -150,6 +153,7 @@ def rename_session(session_id: str, new_name: str):
         conn.close()
     except Exception as e:
         print(f"Error renaming session: {e}")
+        raise e
 
 def delete_session(session_id: str):
     """Deletes a session and all its messages"""
@@ -162,6 +166,7 @@ def delete_session(session_id: str):
         conn.close()
     except Exception as e:
         print(f"Error deleting session: {e}")
+        raise e
 
 def save_message(session_id: str, role: str, content: str, sql_query: str or None = None, query_result_json: str or None = None):
     """Saves a chat message linked to a session"""
@@ -176,6 +181,7 @@ def save_message(session_id: str, role: str, content: str, sql_query: str or Non
         conn.close()
     except Exception as e:
         print(f"Error saving message: {e}")
+        raise e
 
 def get_session_messages(session_id: str) -> list:
     """Fetches all messages for a specific session sorted by timestamp ASC"""
@@ -194,4 +200,17 @@ def get_session_messages(session_id: str) -> list:
         return [dict(zip(columns, row)) for row in rows]
     except Exception as e:
         print(f"Error fetching session messages: {e}")
-        return []
+        raise e
+
+def delete_customer(customer_id: int):
+    """Deletes a customer from the database (satisfying GDPR Right to Erasure)"""
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA foreign_keys = ON;")
+        cursor.execute("DELETE FROM customers WHERE customer_id = ?;", (customer_id,))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"Error deleting customer: {e}")
+        raise e

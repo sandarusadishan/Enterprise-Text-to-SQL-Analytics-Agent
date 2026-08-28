@@ -1,6 +1,9 @@
 import uuid
 import json
 import sys
+import os
+import time
+import logging
 
 # Force standard output to UTF-8 to prevent charmap UnicodeEncodeError on Windows
 if hasattr(sys.stdout, 'reconfigure'):
@@ -8,68 +11,145 @@ if hasattr(sys.stdout, 'reconfigure'):
 if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8')
 
-from fastapi import FastAPI, HTTPException
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    handlers=[
+        logging.StreamHandler(sys.stdout)
+    ]
+)
+logger = logging.getLogger("omniquery.api")
+
+from fastapi import FastAPI, HTTPException, Security, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security.api_key import APIKeyHeader
 from pydantic import BaseModel
+from dotenv import load_dotenv
+
+# Load environment variables
+load_dotenv()
+
 from database.schema import (
     create_session,
     get_all_sessions,
     delete_session,
     save_message,
     get_session_messages,
-    rename_session
+    rename_session,
+    delete_customer
 )
 from agent.graph import agent_app
 
 app = FastAPI(title="OmniQuery API", version="1.0.0")
 
-# Enable CORS for the React development server on port 5173
+# Enable CORS for the allowed origins
+origins_str = os.getenv("ALLOWED_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
+origins = [origin.strip() for origin in origins_str.split(",") if origin.strip()]
+logger.info(f"Configured CORS allowed origins: {origins}")
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+# API Key Authentication Setup
+API_KEY_NAME = "X-API-Key"
+api_key_header = APIKeyHeader(name=API_KEY_NAME, auto_error=True)
+
+def verify_api_key(api_key: str = Security(api_key_header)):
+    expected_key = os.getenv("BACKEND_API_KEY", "dev-api-key-12345")
+    if api_key != expected_key:
+        logger.warning("Unauthenticated API access attempt.")
+        raise HTTPException(status_code=403, detail="Could not validate credentials")
+    return api_key
+
+# In-Memory sliding window rate limiter (max 60 requests per minute per IP)
+RATE_LIMIT_WINDOW = 60  # seconds
+RATE_LIMIT_MAX_REQUESTS = 60
+request_history = {}  # IP -> list of timestamps
+
+def rate_limiter(request: Request):
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.time()
+    
+    # Prune historical requests outside the time window
+    timestamps = request_history.get(client_ip, [])
+    timestamps = [t for t in timestamps if now - t < RATE_LIMIT_WINDOW]
+    
+    if len(timestamps) >= RATE_LIMIT_MAX_REQUESTS:
+        logger.warning(f"Rate limit exceeded for client IP: {client_ip}")
+        raise HTTPException(status_code=429, detail="Rate limit exceeded. Try again later.")
+        
+    timestamps.append(now)
+    request_history[client_ip] = timestamps
+
+# Apply rate limiting globally to the FastAPI app
+app.router.dependencies.append(Depends(rate_limiter))
+
 class MessageInput(BaseModel):
     question: str
 
-@app.get("/api/sessions")
+@app.get("/health")
+def health_check():
+    """Unauthenticated health probe to check server status and database connectivity"""
+    try:
+        from database.connection import get_db_connection
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1")
+        cursor.fetchone()
+        conn.close()
+        return {"status": "healthy", "database": "connected"}
+    except Exception as e:
+        logger.error(f"Health check failed: {e}")
+        raise HTTPException(status_code=503, detail=f"Unhealthy: {str(e)}")
+
+@app.get("/api/sessions", dependencies=[Depends(verify_api_key)])
 def list_sessions():
     try:
         return get_all_sessions()
     except Exception as e:
+        logger.error(f"Error listing sessions: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.post("/api/sessions")
+@app.post("/api/sessions", dependencies=[Depends(verify_api_key)])
 def start_session():
     try:
         session_id = str(uuid.uuid4())
         create_session(session_id, "New Chat")
+        logger.info(f"Created session: {session_id}")
         return {"session_id": session_id, "session_name": "New Chat"}
     except Exception as e:
+        logger.error(f"Error starting session: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.delete("/api/sessions/{session_id}")
+@app.delete("/api/sessions/{session_id}", dependencies=[Depends(verify_api_key)])
 def remove_session(session_id: str):
     try:
         delete_session(session_id)
+        logger.info(f"Deleted session: {session_id}")
         return {"status": "success"}
     except Exception as e:
+        logger.error(f"Error deleting session {session_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/api/sessions/{session_id}/messages")
+@app.get("/api/sessions/{session_id}/messages", dependencies=[Depends(verify_api_key)])
 def list_messages(session_id: str):
     try:
         return get_session_messages(session_id)
     except Exception as e:
+        logger.error(f"Error retrieving messages for session {session_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.post("/api/sessions/{session_id}/messages")
+@app.post("/api/sessions/{session_id}/messages", dependencies=[Depends(verify_api_key)])
 def send_message(session_id: str, data: MessageInput):
     try:
         question = data.question
+        logger.info(f"Message received in session {session_id}: '{question}'")
         
         # Load existing messages to construct conversation history context
         existing_messages = get_session_messages(session_id)
@@ -132,8 +212,24 @@ def send_message(session_id: str, data: MessageInput):
             "query_result_json": result_json_str
         }
     except Exception as e:
+        logger.error(f"Error handling message in session {session_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.delete("/api/customers/{customer_id}", dependencies=[Depends(verify_api_key)])
+def remove_customer(customer_id: int):
+    """Deletes a customer (satisfying Right to Erasure / GDPR)"""
+    try:
+        delete_customer(customer_id)
+        logger.info(f"Customer {customer_id} deleted successfully.")
+        return {"status": "success", "message": f"Customer {customer_id} deleted."}
+    except Exception as e:
+        logger.error(f"Error deleting customer {customer_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+    reload_app = os.getenv("BACKEND_RELOAD", "true").lower() == "true"
+    host = os.getenv("BACKEND_HOST", "127.0.0.1")
+    port = int(os.getenv("BACKEND_PORT", "8000"))
+    logger.info(f"Starting server on {host}:{port} (reload={reload_app})")
+    uvicorn.run("main:app", host=host, port=port, reload=reload_app)

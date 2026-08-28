@@ -5,7 +5,8 @@ import ChatFeed from './components/ChatFeed';
 import ChatInput from './components/ChatInput';
 import SystemControls from './components/SystemControls';
 
-const API_BASE = 'http://localhost:8000/api';
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000/api';
+axios.defaults.headers.common['X-API-Key'] = import.meta.env.VITE_API_KEY || 'dev-api-key-12345';
 
 export default function App() {
   const [sessions, setSessions] = useState([]);
@@ -281,6 +282,7 @@ export default function App() {
         showSettings={showSettings}
         onClose={() => setShowSettings(false)}
         onResetSessions={handleResetSession}
+        apiBase={API_BASE}
       />
     </div>
   );
