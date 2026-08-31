@@ -48,6 +48,18 @@ def get_content_text(content) -> str:
         return "".join(parts)
     return str(content)
 
+def redact_sql_literals(sql: str) -> str:
+    """Redacts quoted literal values (e.g. WHERE/LIKE clause values) from a SQL
+    string before it is logged, since LLM-generated SQL can embed literal PII
+    pulled straight from the user's question."""
+    if not sql:
+        return sql
+    return re.sub(r"'[^']*'", "'<redacted>'", sql)
+
+# Hard cap on rows returned to the caller, independent of what the
+# LLM-generated SQL requests
+MAX_ROWS_RETURNED = 1000
+
 # SQLite custom authorizer callback to block write operations
 def read_only_authorizer(action, arg1, arg2, dbname, trigger):
     allowed_actions = {
@@ -61,23 +73,23 @@ def read_only_authorizer(action, arg1, arg2, dbname, trigger):
 
 # 1. SQL Generation Node
 def generate_sql_node(state: AgentState) -> AgentState:
-    logger.info(f"[Node 1: Generate SQL] Question: '{state['question']}'")
+    logger.info(f"[Node 1: Generate SQL] Received question (length={len(state['question'])})")
     schema = get_db_schema()
-    
+
     # Prepend history context if present
     history_str = state.get("history", "")
     question_with_context = state['question']
     if history_str:
         question_with_context = f"Conversation History:\n{history_str}\n\nUser's Current Question: {state['question']}"
-        
+
     prompt = SQL_GENERATION_PROMPT.format(schema=schema, question=question_with_context)
     response = llm.invoke(prompt)
     raw_sql = get_content_text(response.content).strip()
-    
+
     # Strip markdown block decorations if generated
     cleaned_sql = re.sub(r'```sql|```', '', raw_sql).strip()
-    
-    logger.info(f"Generated SQL: {cleaned_sql}")
+
+    logger.info(f"Generated SQL: {redact_sql_literals(cleaned_sql)}")
     return {
         "sql_query": cleaned_sql,
         "error_message": None
@@ -87,7 +99,7 @@ def generate_sql_node(state: AgentState) -> AgentState:
 def execute_sql_node(state: AgentState) -> AgentState:
     logger.info("[Node 2: Execute SQL] Running Query...")
     sql = state.get("sql_query")
-    
+
     # Security Guardrail Check (Strictly Read-Only on MS SQL / SQLite)
     forbidden_keywords = ["DROP", "DELETE", "UPDATE", "INSERT", "ALTER", "TRUNCATE", "CREATE"]
     if any(keyword in sql.upper() for keyword in forbidden_keywords):
@@ -103,20 +115,27 @@ def execute_sql_node(state: AgentState) -> AgentState:
         conn.set_authorizer(read_only_authorizer)
         cursor = conn.cursor()
         cursor.execute(sql)
-        results = cursor.fetchall()
-        
+
         # Get columns list from cursor description
         columns = [description[0] for description in cursor.description] if cursor.description else []
-        
-        # Parse pyodbc Row objects to clean tuples
+
+        # Enforce a hard row cap server-side, independent of what the LLM-generated
+        # query requests, so a broad SELECT can never fully materialize in memory
+        results = cursor.fetchmany(MAX_ROWS_RETURNED)
+        truncated = cursor.fetchone() is not None
+
+        # Parse row objects to clean tuples
         results_tuples = [tuple(row) for row in results]
         conn.close()
-        
+
+        if truncated:
+            logger.warning(f"Query result truncated to the first {MAX_ROWS_RETURNED} rows.")
         logger.info(f"Executed Successfully! Rows fetched: {len(results_tuples)}")
         return {
             "query_result": results_tuples,
             "column_names": columns,
-            "error_message": None
+            "error_message": None,
+            "truncated": truncated
         }
     except Exception as e:
         logger.error(f"SQL Execution Failed: {e}")
@@ -129,12 +148,12 @@ def execute_sql_node(state: AgentState) -> AgentState:
 def fix_sql_node(state: AgentState) -> AgentState:
     logger.warning(f"[Node 3: Self-Correction] Fixing SQL Error: {state['error_message']}")
     schema = get_db_schema()
-    
+
     history_str = state.get("history", "")
     question_with_context = state['question']
     if history_str:
         question_with_context = f"Conversation History:\n{history_str}\n\nUser's Current Question: {state['question']}"
-        
+
     prompt = SQL_FIX_PROMPT.format(
         schema=schema,
         sql_query=state['sql_query'],
@@ -143,8 +162,8 @@ def fix_sql_node(state: AgentState) -> AgentState:
     )
     response = llm.invoke(prompt)
     fixed_sql = re.sub(r'```sql|```', '', get_content_text(response.content).strip()).strip()
-    logger.info(f"Corrected SQL: {fixed_sql}")
-    
+    logger.info(f"Corrected SQL: {redact_sql_literals(fixed_sql)}")
+
     return {
         "sql_query": fixed_sql,
         "error_message": None
@@ -155,32 +174,38 @@ def generate_analytics_node(state: AgentState) -> AgentState:
     logger.info("[Node 4: Analytics & Insights] Generating Insights & Chart...")
     results = state.get("query_result")
     columns = state.get("column_names")
-    
+
     if not results or not columns:
         return {"insights": "No data found to generate analytics.", "chart_json": None}
 
     # Build DataFrame from db rows
     df = pd.DataFrame(results, columns=columns)
-    
+
     # Redact customer personal data (PII) before sending to external LLM
     redacted_df = df.copy()
     for col in redacted_df.columns:
         if col.lower() in ['name', 'customer_name', 'email', 'phone', 'address']:
             redacted_df[col] = redacted_df[col].apply(lambda x: "[REDACTED]" if pd.notnull(x) else x)
-            
+
     # Prompt Gemini for text summary insights
     prompt = ANALYTICS_PROMPT.format(question=state['question'], data_df=redacted_df.to_string(index=False))
     insights_response = get_content_text(llm.invoke(prompt).content).strip()
-    
+
     # Generate Interactive Plotly Fig Config if valid columns are present
     fig = None
     if len(df.columns) >= 2 and len(df) > 0:
         x_col = df.columns[1] if len(df.columns) > 1 else df.columns[0]
         y_col = df.columns[-1]
-        
+
         if pd.api.types.is_numeric_dtype(df[y_col]):
             fig = px.bar(df, x=x_col, y=y_col, title=f"{y_col} by {x_col}", template="plotly_white")
-    
+
+    if state.get("truncated"):
+        insights_response = (
+            f"⚠️ Results were truncated to the first {MAX_ROWS_RETURNED} rows.\n\n"
+            + insights_response
+        )
+
     logger.info("Analytics & Visualizations Ready!")
     return {
         "insights": insights_response,
