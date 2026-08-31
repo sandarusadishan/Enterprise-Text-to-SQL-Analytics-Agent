@@ -4,11 +4,15 @@ import io
 import csv
 import base64
 import os
+import logging
 import plotly.express as px
 from dotenv import load_dotenv
 
 # Environment Variables auto-load
 load_dotenv()
+
+# Module logger for surfacing unexpected agent-invocation errors
+logger = logging.getLogger("omniquery.app")
 
 
 # ── Base64 Logo Helper ────────────────────────────────────────────────────────
@@ -764,30 +768,36 @@ if user_question:
         }
         
         # Execute LangGraph Workflow
-        final_output = agent_app.invoke(initial_state)
-        
-        # Prepare assistant text content
-        error_msg = final_output.get("error_message")
-        if error_msg:
-            assistant_content = f"❌ Execution Error: {error_msg}"
-            result_json_str = None
+        try:
+            final_output = agent_app.invoke(initial_state)
+
+            # Prepare assistant text content
+            error_msg = final_output.get("error_message")
+            if error_msg:
+                assistant_content = f"❌ Execution Error: {error_msg}"
+                result_json_str = None
+            else:
+                assistant_content = final_output.get("insights", "Here are the query results:")
+
+                # Prepare result JSON
+                columns = final_output.get("column_names") or []
+                rows = final_output.get("query_result") or []
+                import json
+                result_json_str = json.dumps({"columns": columns, "rows": rows})
+
+            # Save assistant message to database
+            save_message(
+                session_id=active_session_id,
+                role="assistant",
+                content=assistant_content,
+                sql_query=final_output.get("sql_query"),
+                query_result_json=result_json_str
+            )
+        except Exception as e:
+            # Never let an agent/LLM failure crash the Streamlit script - log it
+            # and surface a friendly error to the user instead.
+            logger.error(f"Agent invocation failed for session {active_session_id}: {e}")
+            st.error(f"⚠️ Sorry, something went wrong while processing your question: {e}")
         else:
-            assistant_content = final_output.get("insights", "Here are the query results:")
-            
-            # Prepare result JSON
-            columns = final_output.get("column_names") or []
-            rows = final_output.get("query_result") or []
-            import json
-            result_json_str = json.dumps({"columns": columns, "rows": rows})
-            
-        # Save assistant message to database
-        save_message(
-            session_id=active_session_id,
-            role="assistant",
-            content=assistant_content,
-            sql_query=final_output.get("sql_query"),
-            query_result_json=result_json_str
-        )
-        
-        # Rerun to update chat screen
-        st.rerun()
+            # Rerun to update chat screen
+            st.rerun()
