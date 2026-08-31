@@ -67,6 +67,18 @@ def verify_api_key(api_key: str = Security(api_key_header)):
         raise HTTPException(status_code=403, detail="Could not validate credentials")
     return api_key
 
+# Admin API Key Authentication Setup - required in addition to the regular API key
+# for destructive/admin-only actions, so a plain chat API-key holder cannot invoke them.
+ADMIN_API_KEY_NAME = "X-Admin-Key"
+admin_api_key_header = APIKeyHeader(name=ADMIN_API_KEY_NAME, auto_error=True)
+
+def verify_admin_api_key(admin_api_key: str = Security(admin_api_key_header)):
+    expected_admin_key = os.getenv("ADMIN_API_KEY", "dev-admin-key-12345")
+    if admin_api_key != expected_admin_key:
+        logger.warning("Unauthorized admin-only action attempt.")
+        raise HTTPException(status_code=403, detail="Admin privileges required for this action")
+    return admin_api_key
+
 # In-Memory sliding window rate limiter (max 60 requests per minute per IP)
 RATE_LIMIT_WINDOW = 60  # seconds
 RATE_LIMIT_MAX_REQUESTS = 60
@@ -215,7 +227,7 @@ def send_message(session_id: str, data: MessageInput):
         logger.error(f"Error handling message in session {session_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.delete("/api/customers/{customer_id}", dependencies=[Depends(verify_api_key)])
+@app.delete("/api/customers/{customer_id}", dependencies=[Depends(verify_api_key), Depends(verify_admin_api_key)])
 def remove_customer(customer_id: int):
     """Deletes a customer (satisfying Right to Erasure / GDPR)"""
     try:
