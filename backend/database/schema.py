@@ -70,7 +70,8 @@ def get_db_schema() -> str:
         schema = "\n".join([t[0] for t in tables if t[0] is not None])
         return schema
     except Exception as e:
-        return f"Error extracting schema: {e}"
+        print(f"Error extracting schema: {e}")
+        raise
 
 def save_query_history(question: str, sql_query: str or None, insights: str or None, rows_fetched: int or None, status: str):
     """Saves a query execution log into the query_history table (legacy)"""

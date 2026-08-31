@@ -1,16 +1,8 @@
 import React from 'react';
-import axios from 'axios';
-import { Trash2, RefreshCw } from 'lucide-react';
+import { Trash2 } from 'lucide-react';
 
 export default function SystemControls({ showSettings, onClose, onResetSessions, apiBase }) {
   if (!showSettings) return null;
-
-  const handleClearCache = () => {
-    // Dummy cache clear API invocation
-    axios.get(`${apiBase}/sessions`).catch(() => {});
-    alert('Vite cache cleared successfully!');
-    onClose();
-  };
 
   return (
     <div className="popover-backdrop" onClick={onClose}>
@@ -20,11 +12,6 @@ export default function SystemControls({ showSettings, onClose, onResetSessions,
         <button className="popover-btn reset" onClick={onResetSessions}>
           <Trash2 size={16} />
           Reset Database Sessions
-        </button>
-        
-        <button className="popover-btn" onClick={handleClearCache}>
-          <RefreshCw size={16} />
-          Clear Local Cache
         </button>
 
         <div className="popover-info-box">
