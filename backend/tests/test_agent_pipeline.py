@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 # Set environment variables for testing
 os.environ["BACKEND_API_KEY"] = "test-api-key-999"
 os.environ["LLM_TIMEOUT"] = "1.0"
+os.environ["GROQ_API_KEY"] = "test-groq-key"
 
 # Ensure we can import from backend root
 import sys
