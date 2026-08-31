@@ -56,13 +56,32 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Set baseline HTTP security headers on every response
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["Content-Security-Policy"] = "default-src 'self'"
+    response.headers["Strict-Transport-Security"] = "max-age=15552000; includeSubDomains"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    return response
+
 # API Key Authentication Setup
 API_KEY_NAME = "X-API-Key"
 api_key_header = APIKeyHeader(name=API_KEY_NAME, auto_error=True)
 
+# Fail fast at startup if no API key is configured - never fall back to a
+# hardcoded, publicly-known credential.
+BACKEND_API_KEY = os.environ.get("BACKEND_API_KEY")
+if not BACKEND_API_KEY:
+    raise RuntimeError(
+        "BACKEND_API_KEY environment variable must be set - no hardcoded fallback is allowed."
+    )
+
 def verify_api_key(api_key: str = Security(api_key_header)):
-    expected_key = os.getenv("BACKEND_API_KEY", "dev-api-key-12345")
-    if api_key != expected_key:
+    if api_key != BACKEND_API_KEY:
         logger.warning("Unauthenticated API access attempt.")
         raise HTTPException(status_code=403, detail="Could not validate credentials")
     return api_key
@@ -70,22 +89,44 @@ def verify_api_key(api_key: str = Security(api_key_header)):
 # In-Memory sliding window rate limiter (max 60 requests per minute per IP)
 RATE_LIMIT_WINDOW = 60  # seconds
 RATE_LIMIT_MAX_REQUESTS = 60
-request_history = {}  # IP -> list of timestamps
+# Hard cap on distinct clients tracked at once so the store can't grow unbounded
+RATE_LIMIT_MAX_TRACKED_CLIENTS = 10000
+request_history = {}  # IP -> list of timestamps (pruned + size-bounded, see rate_limiter)
+
+def _evict_stale_clients(now: float):
+    """Bound the rate-limiter store: drop clients whose requests have fully
+    aged out of the window, then hard-cap total tracked clients as a safety
+    net, so the dict never grows without limit."""
+    stale_ips = [
+        ip for ip, timestamps in request_history.items()
+        if not timestamps or now - timestamps[-1] >= RATE_LIMIT_WINDOW
+    ]
+    for ip in stale_ips:
+        del request_history[ip]
+
+    if len(request_history) > RATE_LIMIT_MAX_TRACKED_CLIENTS:
+        overflow = len(request_history) - RATE_LIMIT_MAX_TRACKED_CLIENTS
+        for ip in list(request_history.keys())[:overflow]:
+            del request_history[ip]
 
 def rate_limiter(request: Request):
     client_ip = request.client.host if request.client else "unknown"
     now = time.time()
-    
+
     # Prune historical requests outside the time window
     timestamps = request_history.get(client_ip, [])
     timestamps = [t for t in timestamps if now - t < RATE_LIMIT_WINDOW]
-    
+
     if len(timestamps) >= RATE_LIMIT_MAX_REQUESTS:
         logger.warning(f"Rate limit exceeded for client IP: {client_ip}")
         raise HTTPException(status_code=429, detail="Rate limit exceeded. Try again later.")
-        
+
     timestamps.append(now)
     request_history[client_ip] = timestamps
+
+    # Keep the in-memory store bounded instead of letting it grow forever
+    if len(request_history) > RATE_LIMIT_MAX_TRACKED_CLIENTS:
+        _evict_stale_clients(now)
 
 # Apply rate limiting globally to the FastAPI app
 app.router.dependencies.append(Depends(rate_limiter))
@@ -149,25 +190,25 @@ def list_messages(session_id: str):
 def send_message(session_id: str, data: MessageInput):
     try:
         question = data.question
-        logger.info(f"Message received in session {session_id}: '{question}'")
-        
+        logger.info(f"Message received in session {session_id}, length={len(question)}")
+
         # Load existing messages to construct conversation history context
         existing_messages = get_session_messages(session_id)
-        
+
         # Save user prompt
         save_message(session_id=session_id, role="user", content=question)
-        
+
         # If this is the first message in the session, auto-rename the session
         if not existing_messages or len(existing_messages) == 0:
             rename_session(session_id, question[:36])
-            
+
         # Format history string
         history_parts = []
         for msg in existing_messages:
             role_label = "User" if msg["role"] == "user" else "Assistant"
             history_parts.append(f"{role_label}: {msg['content']}")
         history_str = "\n".join(history_parts)
-        
+
         # Run LangGraph Workflow
         initial_state = {
             "question": question,
@@ -180,9 +221,9 @@ def send_message(session_id: str, data: MessageInput):
             "chart_json": None,
             "history": history_str
         }
-        
+
         final_output = agent_app.invoke(initial_state)
-        
+
         # Format assistant content
         error_msg = final_output.get("error_message")
         if error_msg:
@@ -190,12 +231,12 @@ def send_message(session_id: str, data: MessageInput):
             result_json_str = None
         else:
             assistant_content = final_output.get("insights", "Here are the query results:")
-            
+
             # Serialize column names and query results to JSON
             columns = final_output.get("column_names") or []
             rows = final_output.get("query_result") or []
             result_json_str = json.dumps({"columns": columns, "rows": rows})
-            
+
         # Save assistant response
         save_message(
             session_id=session_id,
@@ -204,7 +245,7 @@ def send_message(session_id: str, data: MessageInput):
             sql_query=final_output.get("sql_query"),
             query_result_json=result_json_str
         )
-        
+
         return {
             "role": "assistant",
             "content": assistant_content,

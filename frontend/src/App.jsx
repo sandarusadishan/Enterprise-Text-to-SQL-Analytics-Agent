@@ -6,7 +6,12 @@ import ChatInput from './components/ChatInput';
 import SystemControls from './components/SystemControls';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000/api';
-axios.defaults.headers.common['X-API-Key'] = import.meta.env.VITE_API_KEY || 'dev-api-key-12345';
+
+const VITE_API_KEY = import.meta.env.VITE_API_KEY;
+if (!VITE_API_KEY) {
+  throw new Error('VITE_API_KEY environment variable must be set - no hardcoded fallback is allowed.');
+}
+axios.defaults.headers.common['X-API-Key'] = VITE_API_KEY;
 
 export default function App() {
   const [sessions, setSessions] = useState([]);
