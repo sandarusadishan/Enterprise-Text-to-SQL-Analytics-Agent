@@ -141,5 +141,65 @@ class TestOmniQueryPipeline(unittest.TestCase):
         from database.schema import delete_session
         delete_session(session_id, "owner-gdpr")
 
+    def test_multi_agent_combiner_aggregation(self):
+        """Verify that the Combiner Node aggregates Specialist Agent outputs into final_response"""
+        from agent.nodes import combiner_node
+        
+        state = {
+            "sql_query": "SELECT category, SUM(amount) FROM sales GROUP BY category;",
+            "column_names": ["category", "total_sales"],
+            "query_result": [("Electronics", 50000), ("Clothing", 25000)],
+            "business_insights": "• Electronics generated the highest sales.\n• Total sales reached Rs. 75,000.",
+            "chart_config": {"data": [{"type": "bar"}]},
+            "sql_error": None
+        }
+        
+        result = combiner_node(state)
+        final_resp = result.get("final_response")
+        
+        self.assertIsNotNone(final_resp)
+        self.assertEqual(final_resp["role"], "assistant")
+        self.assertEqual(final_resp["status"], "success")
+        self.assertIn("Electronics generated the highest sales", final_resp["content"])
+        self.assertEqual(final_resp["sql_query"], state["sql_query"])
+        self.assertIsNotNone(final_resp["query_result_json"])
+        self.assertEqual(final_resp["chart_config"], state["chart_config"])
+
+    def test_multi_agent_visualization_agent(self):
+        """Verify that the Visualization Specialist generates Plotly chart configs for numeric tables"""
+        from agent.nodes import visualization_agent_node
+        
+        state = {
+            "column_names": ["product_name", "profit"],
+            "query_result": [("Laptop", 1200), ("Smartphone", 800), ("Headphones", 300)]
+        }
+        
+        res = visualization_agent_node(state)
+        self.assertIsNotNone(res.get("chart_config"))
+        self.assertIsNotNone(res.get("chart_json"))
+        # Check Plotly JSON structure
+        self.assertIn("data", res["chart_config"])
+        self.assertIn("layout", res["chart_config"])
+
+    def test_multi_agent_route_after_execution(self):
+        """Verify dynamic fan-out and self-correction routing in the multi-agent graph"""
+        from agent.workflow import route_after_execution
+        
+        # 1. Successful execution -> Fan-Out to Analyst and Visualizer
+        success_state = {"sql_error": None, "error_message": None, "retry_count": 0}
+        routes = route_after_execution(success_state)
+        self.assertEqual(routes, ["business_analyst_agent", "visualization_agent"])
+        
+        # 2. Execution error under retry limit -> Route to SQL Fix Agent
+        error_state = {"sql_error": "no such column: xyz", "retry_count": 0}
+        routes_fix = route_after_execution(error_state)
+        self.assertEqual(routes_fix, ["sql_fix_agent"])
+        
+        # 3. Execution error at max retries -> Route to Combiner Node
+        max_retry_state = {"sql_error": "persistent error", "retry_count": 3}
+        routes_end = route_after_execution(max_retry_state)
+        self.assertEqual(routes_end, ["combiner_node"])
+
 if __name__ == "__main__":
     unittest.main()
+

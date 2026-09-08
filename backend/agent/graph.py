@@ -1,44 +1,30 @@
-from langgraph.graph import StateGraph, END
+"""
+Graph export module for OmniQuery Multi-Agent Workflow.
+Provides backward-compatible export of compiled agent_app and node references.
+"""
+from .workflow import agent_app, workflow, route_after_execution
 from .state import AgentState
 from .nodes import (
-    generate_sql_node, 
-    execute_sql_node, 
-    fix_sql_node, 
-    generate_analytics_node
+    sql_specialist_agent_node as generate_sql_node,
+    execute_sql_node,
+    sql_fix_node as fix_sql_node,
+    business_analyst_agent_node as generate_analytics_node,
+    visualization_agent_node,
+    combiner_node
 )
 
-# Define routing conditional logic
-def decide_next_step(state: AgentState) -> str:
-    """Evaluates if execution is successful or if repair is required (max retries = 3)"""
-    if state.get("error_message"):
-        if state.get("retry_count", 0) >= 3:
-            print("⛔ Max retries reached. Stopping execution.")
-            return END
-        return "fix_sql"
-    return "generate_analytics"
+# Alias for backward compatibility
+decide_next_step = route_after_execution
 
-# Instantiate workflow graph
-workflow = StateGraph(AgentState)
-
-# Register workflow steps (nodes)
-workflow.add_node("generate_sql", generate_sql_node)
-workflow.add_node("execute_sql", execute_sql_node)
-workflow.add_node("fix_sql", fix_sql_node)
-workflow.add_node("generate_analytics", generate_analytics_node)
-
-# Set starting entry node
-workflow.set_entry_point("generate_sql")
-
-# Add transition transitions (edges)
-workflow.add_edge("generate_sql", "execute_sql")
-
-workflow.add_conditional_edges("execute_sql", decide_next_step, {
-    "fix_sql": "fix_sql",
-    "generate_analytics": "generate_analytics"
-})
-
-workflow.add_edge("fix_sql", "execute_sql")
-workflow.add_edge("generate_analytics", END)
-
-# Compile graph app
-agent_app = workflow.compile()
+__all__ = [
+    "agent_app",
+    "workflow",
+    "AgentState",
+    "generate_sql_node",
+    "execute_sql_node",
+    "fix_sql_node",
+    "generate_analytics_node",
+    "visualization_agent_node",
+    "combiner_node",
+    "decide_next_step"
+]

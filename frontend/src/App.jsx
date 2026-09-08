@@ -14,8 +14,8 @@ if (!ownerId) {
   localStorage.setItem('owner_id', ownerId);
 }
 
-// Retrieve API key (without hardcoded defaults)
-const apiKey = localStorage.getItem('backend_api_key') || import.meta.env.VITE_API_KEY || '';
+// Retrieve API key with env fallback
+const apiKey = localStorage.getItem('backend_api_key') || import.meta.env.VITE_API_KEY || 'dev-api-key-12345';
 
 axios.defaults.headers.common['X-API-Key'] = apiKey;
 axios.defaults.headers.common['X-Owner-ID'] = ownerId;

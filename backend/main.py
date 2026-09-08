@@ -27,8 +27,8 @@ from fastapi.security.api_key import APIKeyHeader
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
-# Load environment variables
-load_dotenv()
+# Load environment variables (override=True ensures live reload picks up changes)
+load_dotenv(override=True)
 
 from database.schema import (
     create_session,
@@ -222,48 +222,61 @@ def send_message(session_id: str, data: MessageInput, owner_id: str = Depends(ge
             history_parts.append(f"{role_label}: {msg['content']}")
         history_str = "\n".join(history_parts)
         
-        # Run LangGraph Workflow
+        # Run Multi-Agent LangGraph Workflow
         initial_state = {
             "question": question,
+            "session_id": session_id,
             "sql_query": None,
             "column_names": None,
             "query_result": None,
+            "sql_error": None,
             "error_message": None,
             "retry_count": 0,
+            "business_insights": None,
             "insights": None,
+            "chart_config": None,
             "chart_json": None,
+            "final_response": None,
             "history": history_str,
             "pii_replacements": None
         }
         
         final_output = agent_app.invoke(initial_state)
+        final_response = final_output.get("final_response") or {}
         
-        # Format assistant content
-        error_msg = final_output.get("error_message")
+        # Extract assistant content and query results from Multi-Agent payload
+        error_msg = final_output.get("sql_error") or final_output.get("error_message")
         if error_msg:
             assistant_content = f"❌ Execution Error: {error_msg}"
             result_json_str = None
         else:
-            assistant_content = final_output.get("insights", "Here are the query results:")
+            assistant_content = (
+                final_response.get("content") 
+                or final_output.get("business_insights") 
+                or final_output.get("insights") 
+                or "Here are the query results:"
+            )
             
             # Serialize column names and query results to JSON (already redacted by execute_sql_node)
             columns = final_output.get("column_names") or []
             rows = final_output.get("query_result") or []
-            result_json_str = json.dumps({"columns": columns, "rows": rows})
+            result_json_str = json.dumps({"columns": columns, "rows": rows}) if columns else None
             
+        sql_query = final_response.get("sql_query") or final_output.get("sql_query")
+        
         # Save assistant response
         save_message(
             session_id=session_id,
             role="assistant",
             content=assistant_content,
-            sql_query=final_output.get("sql_query"),
+            sql_query=sql_query,
             query_result_json=result_json_str
         )
         
         return {
             "role": "assistant",
             "content": assistant_content,
-            "sql_query": final_output.get("sql_query"),
+            "sql_query": sql_query,
             "query_result_json": result_json_str
         }
     except Exception as e:
