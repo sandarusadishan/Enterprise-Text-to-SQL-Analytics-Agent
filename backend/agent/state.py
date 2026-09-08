@@ -10,3 +10,4 @@ class AgentState(TypedDict):
     insights: Optional[str]
     chart_json: Optional[Any]
     history: Optional[str]
+    pii_replacements: Optional[dict]

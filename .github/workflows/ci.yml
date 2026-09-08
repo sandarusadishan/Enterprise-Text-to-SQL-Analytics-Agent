@@ -6,41 +6,62 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
 
     steps:
     - name: Checkout Repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@f67e2a3f3bd086a21d7f1ad2f660acb06d8c36b3 # v5.3.0
       with:
         python-version: '3.10'
 
-    - name: Install System ODBC dependencies (Linux)
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y unixodbc-dev
-
     - name: Cache Pip Dependencies
-      uses: actions/cache@v4
+      uses: actions/cache@0c907a75c2ee0bec9c7e04151322fe3d449f2b84 # v4.2.0
       with:
         path: ~/.cache/pip
         key: ${{ runner.os }}-pip-${{ hashFiles('backend/requirements.txt') }}
         restore-keys: |
           ${{ runner.os }}-pip-
 
-    - name: Install Dependencies
+    - name: Install Backend Dependencies
       run: |
         python -m pip install --upgrade pip
         pip install -r backend/requirements.txt
 
     - name: Run Schema Setup
       run: |
-        python backend/setup_db.py
+        cd backend
+        python setup_db.py
 
     - name: Run Unit Tests
       run: |
-        python -m unittest discover -s backend/tests -p "test_*.py"
+        cd backend
+        python -m unittest discover -s tests -p "test_*.py"
+
+    - name: Set up Node.js
+      uses: actions/setup-node@39a5b03e224f62122366228795be5390632d4e32 # v4.2.0
+      with:
+        node-version: '20'
+
+    - name: Install Frontend Dependencies
+      run: |
+        cd frontend
+        npm ci
+
+    - name: Lint Frontend
+      run: |
+        cd frontend
+        npm run lint
+
+    - name: Build Frontend
+      run: |
+        cd frontend
+        npm run build
+

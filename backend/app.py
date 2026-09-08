@@ -10,6 +10,25 @@ from dotenv import load_dotenv
 # Environment Variables auto-load
 load_dotenv()
 
+# API Key Verification in Streamlit
+expected_key = os.getenv("BACKEND_API_KEY")
+if expected_key:
+    if "authenticated" not in st.session_state:
+        st.session_state.authenticated = False
+        
+    if not st.session_state.authenticated:
+        st.markdown("<h2 style='text-align: center; color: #FFFFFF;'>🔒 OmniQuery Portal - Authentication Required</h2>", unsafe_allow_html=True)
+        entered_key = st.text_input("Enter Backend API Key:", type="password")
+        if st.button("Authenticate"):
+            if entered_key == expected_key:
+                st.session_state.authenticated = True
+                st.success("Authenticated successfully!")
+                st.rerun()
+            else:
+                st.error("Invalid API Key.")
+        st.stop()
+
+
 
 # ── Base64 Logo Helper ────────────────────────────────────────────────────────
 def get_logo_base64(path: str = "assets/logo.png") -> str:

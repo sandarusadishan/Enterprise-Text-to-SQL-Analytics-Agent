@@ -6,7 +6,19 @@ import ChatInput from './components/ChatInput';
 import SystemControls from './components/SystemControls';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000/api';
-axios.defaults.headers.common['X-API-Key'] = import.meta.env.VITE_API_KEY || 'dev-api-key-12345';
+
+// Retrieve or generate unique client-side Owner ID for tenant separation
+let ownerId = localStorage.getItem('owner_id');
+if (!ownerId) {
+  ownerId = 'owner-' + Math.random().toString(36).substring(2, 15) + '-' + Math.random().toString(36).substring(2, 15);
+  localStorage.setItem('owner_id', ownerId);
+}
+
+// Retrieve API key (without hardcoded defaults)
+const apiKey = localStorage.getItem('backend_api_key') || import.meta.env.VITE_API_KEY || '';
+
+axios.defaults.headers.common['X-API-Key'] = apiKey;
+axios.defaults.headers.common['X-Owner-ID'] = ownerId;
 
 export default function App() {
   const [sessions, setSessions] = useState([]);
@@ -175,7 +187,9 @@ export default function App() {
 
   // Load list of sessions on component mount
   useEffect(() => {
-    fetchSessions(true);
+    if (apiKey) {
+      fetchSessions(true);
+    }
   }, []);
 
   // Fetch active session messages when the active session changes
@@ -268,13 +282,27 @@ export default function App() {
           chatEndRef={chatEndRef}
         />
 
-        {/* Fixed Bottom Input Bar */}
-        <ChatInput 
-          inputText={inputText}
-          setInputText={setInputText}
-          onSendMessage={handleSendMessage}
-          loading={loading}
-        />
+        {/* Fixed Bottom Input Bar or Missing API Key Warning */}
+        {!apiKey ? (
+          <div style={{
+            padding: '16px',
+            backgroundColor: 'rgba(239, 68, 68, 0.15)',
+            borderTop: '1px solid #ef4444',
+            color: '#ef4444',
+            textAlign: 'center',
+            fontSize: '14px',
+            fontWeight: '500'
+          }}>
+            ⚠️ Warning: Backend API Authentication Key is not configured! Please open settings (⚙️ icon on bottom-left) and set your API Key to enable chat functions.
+          </div>
+        ) : (
+          <ChatInput 
+            inputText={inputText}
+            setInputText={setInputText}
+            onSendMessage={handleSendMessage}
+            loading={loading}
+          />
+        )}
       </div>
 
       {/* 3. System Controls Popover Modal */}

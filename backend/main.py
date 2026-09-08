@@ -21,7 +21,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("omniquery.api")
 
-from fastapi import FastAPI, HTTPException, Security, Depends, Request
+from fastapi import FastAPI, HTTPException, Security, Depends, Request, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security.api_key import APIKeyHeader
 from pydantic import BaseModel
@@ -56,16 +56,57 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# HTTP Security Headers Middleware
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    # Content Security Policy (allows local dev backend/frontend ports)
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "img-src 'self' data:; "
+        "connect-src 'self' http://localhost:8000 http://127.0.0.1:8000 ws://localhost:5173 ws://127.0.0.1:5173;"
+    )
+    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    return response
+
 # API Key Authentication Setup
 API_KEY_NAME = "X-API-Key"
 api_key_header = APIKeyHeader(name=API_KEY_NAME, auto_error=True)
 
 def verify_api_key(api_key: str = Security(api_key_header)):
-    expected_key = os.getenv("BACKEND_API_KEY", "dev-api-key-12345")
+    expected_key = os.getenv("BACKEND_API_KEY")
+    if not expected_key:
+        logger.error("BACKEND_API_KEY is not configured in the server environment.")
+        raise HTTPException(status_code=500, detail="API security is not configured on this server.")
     if api_key != expected_key:
         logger.warning("Unauthenticated API access attempt.")
         raise HTTPException(status_code=403, detail="Could not validate credentials")
     return api_key
+
+# Admin API Key Authentication (for GDPR deletes)
+ADMIN_KEY_NAME = "X-Admin-Key"
+admin_key_header = APIKeyHeader(name=ADMIN_KEY_NAME, auto_error=True)
+
+def verify_admin_key(admin_key: str = Security(admin_key_header)):
+    expected_admin_key = os.getenv("BACKEND_ADMIN_KEY")
+    if not expected_admin_key:
+        logger.error("BACKEND_ADMIN_KEY is not configured in the server environment.")
+        raise HTTPException(status_code=500, detail="Admin operations are not configured on this server.")
+    if admin_key != expected_admin_key:
+        logger.warning("Unauthorized admin API access attempt.")
+        raise HTTPException(status_code=403, detail="Could not validate admin credentials")
+    return admin_key
+
+# Tenant/Owner Binding Header check
+def get_owner_id(x_owner_id: str = Header(default="default-owner")):
+    return x_owner_id
 
 # In-Memory sliding window rate limiter (max 60 requests per minute per IP)
 RATE_LIMIT_WINDOW = 60  # seconds
@@ -76,10 +117,20 @@ def rate_limiter(request: Request):
     client_ip = request.client.host if request.client else "unknown"
     now = time.time()
     
-    # Prune historical requests outside the time window
+    # Prune expired IP keys to prevent unbounded memory leaks
+    expired_ips = []
+    for ip, ts_list in request_history.items():
+        pruned = [t for t in ts_list if now - t < RATE_LIMIT_WINDOW]
+        if not pruned:
+            expired_ips.append(ip)
+        else:
+            request_history[ip] = pruned
+            
+    for ip in expired_ips:
+        request_history.pop(ip, None)
+        
+    # Process current client IP
     timestamps = request_history.get(client_ip, [])
-    timestamps = [t for t in timestamps if now - t < RATE_LIMIT_WINDOW]
-    
     if len(timestamps) >= RATE_LIMIT_MAX_REQUESTS:
         logger.warning(f"Rate limit exceeded for client IP: {client_ip}")
         raise HTTPException(status_code=429, detail="Rate limit exceeded. Try again later.")
@@ -109,61 +160,64 @@ def health_check():
         raise HTTPException(status_code=503, detail=f"Unhealthy: {str(e)}")
 
 @app.get("/api/sessions", dependencies=[Depends(verify_api_key)])
-def list_sessions():
+def list_sessions(owner_id: str = Depends(get_owner_id)):
     try:
-        return get_all_sessions()
+        return get_all_sessions(owner_id)
     except Exception as e:
         logger.error(f"Error listing sessions: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/sessions", dependencies=[Depends(verify_api_key)])
-def start_session():
+def start_session(owner_id: str = Depends(get_owner_id)):
     try:
         session_id = str(uuid.uuid4())
-        create_session(session_id, "New Chat")
-        logger.info(f"Created session: {session_id}")
+        create_session(session_id, "New Chat", owner_id)
+        logger.info(f"Created session: {session_id} for owner: {owner_id}")
         return {"session_id": session_id, "session_name": "New Chat"}
     except Exception as e:
         logger.error(f"Error starting session: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/api/sessions/{session_id}", dependencies=[Depends(verify_api_key)])
-def remove_session(session_id: str):
+def remove_session(session_id: str, owner_id: str = Depends(get_owner_id)):
     try:
-        delete_session(session_id)
-        logger.info(f"Deleted session: {session_id}")
+        delete_session(session_id, owner_id)
+        logger.info(f"Deleted session: {session_id} for owner: {owner_id}")
         return {"status": "success"}
     except Exception as e:
         logger.error(f"Error deleting session {session_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/sessions/{session_id}/messages", dependencies=[Depends(verify_api_key)])
-def list_messages(session_id: str):
+def list_messages(session_id: str, owner_id: str = Depends(get_owner_id)):
     try:
-        return get_session_messages(session_id)
+        return get_session_messages(session_id, owner_id)
     except Exception as e:
         logger.error(f"Error retrieving messages for session {session_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/sessions/{session_id}/messages", dependencies=[Depends(verify_api_key)])
-def send_message(session_id: str, data: MessageInput):
+def send_message(session_id: str, data: MessageInput, owner_id: str = Depends(get_owner_id)):
     try:
         question = data.question
-        logger.info(f"Message received in session {session_id}: '{question}'")
+        # Scrub logs to prevent PII leaks
+        from agent.nodes import scrub_log_text
+        logger.info(f"Message received in session {session_id}: '{scrub_log_text(question)}'")
         
-        # Load existing messages to construct conversation history context
-        existing_messages = get_session_messages(session_id)
+        # Load existing messages (filtered by owner)
+        existing_messages = get_session_messages(session_id, owner_id)
         
         # Save user prompt
         save_message(session_id=session_id, role="user", content=question)
         
         # If this is the first message in the session, auto-rename the session
         if not existing_messages or len(existing_messages) == 0:
-            rename_session(session_id, question[:36])
+            rename_session(session_id, question[:36], owner_id)
             
-        # Format history string
+        # Format history string (keep only last 10 messages to limit token usage)
         history_parts = []
-        for msg in existing_messages:
+        recent_messages = existing_messages[-10:] if existing_messages else []
+        for msg in recent_messages:
             role_label = "User" if msg["role"] == "user" else "Assistant"
             history_parts.append(f"{role_label}: {msg['content']}")
         history_str = "\n".join(history_parts)
@@ -178,7 +232,8 @@ def send_message(session_id: str, data: MessageInput):
             "retry_count": 0,
             "insights": None,
             "chart_json": None,
-            "history": history_str
+            "history": history_str,
+            "pii_replacements": None
         }
         
         final_output = agent_app.invoke(initial_state)
@@ -191,7 +246,7 @@ def send_message(session_id: str, data: MessageInput):
         else:
             assistant_content = final_output.get("insights", "Here are the query results:")
             
-            # Serialize column names and query results to JSON
+            # Serialize column names and query results to JSON (already redacted by execute_sql_node)
             columns = final_output.get("column_names") or []
             rows = final_output.get("query_result") or []
             result_json_str = json.dumps({"columns": columns, "rows": rows})
@@ -212,12 +267,12 @@ def send_message(session_id: str, data: MessageInput):
             "query_result_json": result_json_str
         }
     except Exception as e:
-        logger.error(f"Error handling message in session {session_id}: {e}")
+        logger.error(f"Error handling message in session {session_id}: {scrub_log_text(str(e))}")
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.delete("/api/customers/{customer_id}", dependencies=[Depends(verify_api_key)])
+@app.delete("/api/customers/{customer_id}", dependencies=[Depends(verify_admin_key)])
 def remove_customer(customer_id: int):
-    """Deletes a customer (satisfying Right to Erasure / GDPR)"""
+    """Deletes a customer securely (restricted to Admin users only)"""
     try:
         delete_customer(customer_id)
         logger.info(f"Customer {customer_id} deleted successfully.")

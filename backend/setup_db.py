@@ -1,5 +1,6 @@
 import sqlite3
 import sys
+from database.schema import clear_schema_cache
 
 # Force standard output to UTF-8 to prevent charmap UnicodeEncodeError on Windows
 if hasattr(sys.stdout, 'reconfigure'):
@@ -52,9 +53,25 @@ def migrate_orders_table(conn):
         cursor.execute("PRAGMA foreign_keys = ON;")
         print("[Migration] Migration complete!")
 
+def migrate_sessions_table(conn):
+    """Checks if sessions table has owner_id column and alters table if missing"""
+    cursor = conn.cursor()
+    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='sessions'")
+    if not cursor.fetchone():
+        return
+        
+    cursor.execute("PRAGMA table_info(sessions)")
+    columns = [col[1] for col in cursor.fetchall()]
+    if 'owner_id' not in columns:
+        print("[Migration] Adding owner_id column to sessions table...")
+        cursor.execute("ALTER TABLE sessions ADD COLUMN owner_id TEXT DEFAULT 'default-owner'")
+        conn.commit()
+        print("[Migration] Column owner_id added successfully!")
+
 # Database එක සාදා connection එක Open කරගැනීම
 conn = sqlite3.connect("company_sales.db")
 migrate_orders_table(conn)
+migrate_sessions_table(conn)
 
 cursor = conn.cursor()
 
@@ -125,4 +142,5 @@ if cursor.fetchone()[0] == 0:
 
 conn.commit()
 conn.close()
+clear_schema_cache()
 print("Database 'company_sales.db' created and populated with sample data successfully!")
