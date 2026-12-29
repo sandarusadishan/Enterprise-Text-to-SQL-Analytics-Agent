@@ -56,19 +56,27 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Build the Content-Security-Policy's connect-src from the same
+# ALLOWED_CORS_ORIGINS used for CORS above, instead of hardcoding dev-only
+# localhost ports - this way CSP automatically tracks whatever real
+# frontend origin(s) an operator configures for production.
+_csp_connect_src = " ".join(origins) if origins else ""
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "img-src 'self' data:; "
+    f"connect-src 'self'{(' ' + _csp_connect_src) if _csp_connect_src else ''};"
+)
+
 # HTTP Security Headers Middleware
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     response = await call_next(request)
-    # Content Security Policy (allows local dev backend/frontend ports)
-    response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline'; "
-        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-        "font-src 'self' https://fonts.gstatic.com; "
-        "img-src 'self' data:; "
-        "connect-src 'self' http://localhost:8000 http://127.0.0.1:8000 ws://localhost:5173 ws://127.0.0.1:5173;"
-    )
+    # Content Security Policy (script-src has no 'unsafe-inline'; connect-src is
+    # derived from the configured ALLOWED_CORS_ORIGINS, not hardcoded dev ports)
+    response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -204,8 +212,10 @@ def send_message(session_id: str, data: MessageInput, owner_id: str = Depends(ge
         from agent.nodes import scrub_log_text
         logger.info(f"Message received in session {session_id}: '{scrub_log_text(question)}'")
         
-        # Load existing messages (filtered by owner)
-        existing_messages = get_session_messages(session_id, owner_id)
+        # Load existing messages (filtered by owner). Only the most recent 10
+        # are fetched at the DB layer (that's all that's used for context below),
+        # instead of loading the entire session history on every chat turn.
+        existing_messages = get_session_messages(session_id, owner_id, limit=10)
         
         # Save user prompt
         save_message(session_id=session_id, role="user", content=question)
@@ -287,7 +297,17 @@ def send_message(session_id: str, data: MessageInput, owner_id: str = Depends(ge
 def remove_customer(customer_id: int):
     """Deletes a customer securely (restricted to Admin users only)"""
     try:
-        delete_customer(customer_id)
+        result = delete_customer(customer_id)
+        if result and result.get("status") == "partial":
+            logger.warning(
+                f"Customer {customer_id} deleted, but PII scrub was incomplete for "
+                f"message ids: {result.get('unscrubbed_message_ids')}"
+            )
+            return {
+                "status": "partial",
+                "message": f"Customer {customer_id} deleted, but some historical records may not be fully scrubbed. See server logs.",
+                "unscrubbed_message_ids": result.get("unscrubbed_message_ids")
+            }
         logger.info(f"Customer {customer_id} deleted successfully.")
         return {"status": "success", "message": f"Customer {customer_id} deleted."}
     except Exception as e:
@@ -296,7 +316,10 @@ def remove_customer(customer_id: int):
 
 if __name__ == "__main__":
     import uvicorn
-    reload_app = os.getenv("BACKEND_RELOAD", "true").lower() == "true"
+    # Default to NO auto-reload when BACKEND_RELOAD is unset - reload is a
+    # dev-only mode that wastes resources and can restart the app mid-request
+    # in production. Set BACKEND_RELOAD=true explicitly for local development.
+    reload_app = os.getenv("BACKEND_RELOAD", "false").lower() == "true"
     host = os.getenv("BACKEND_HOST", "127.0.0.1")
     port = int(os.getenv("BACKEND_PORT", "8000"))
     logger.info(f"Starting server on {host}:{port} (reload={reload_app})")

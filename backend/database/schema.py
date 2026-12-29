@@ -1,5 +1,8 @@
 import json
+import logging
 from .connection import get_db_connection
+
+logger = logging.getLogger("omniquery.database")
 
 # In-memory database schema cache to avoid querying sqlite_master repeatedly
 _SCHEMA_CACHE = None
@@ -230,8 +233,15 @@ def save_message(session_id: str, role: str, content: str, sql_query: str or Non
         if conn:
             conn.close()
 
-def get_session_messages(session_id: str, owner_id: str) -> list:
-    """Fetches all messages for a specific session sorted by timestamp ASC, verified by owner"""
+def get_session_messages(session_id: str, owner_id: str, limit: int or None = None) -> list:
+    """Fetches messages for a specific session sorted by timestamp ASC, verified by owner.
+
+    When `limit` is given, only the most recent `limit` messages are fetched
+    directly at the DB layer (still returned oldest-first) instead of loading
+    every message in the session - callers that only need recent context
+    (e.g. building chat history for the agent) should pass `limit` so the
+    full table isn't scanned on every chat turn.
+    """
     conn = None
     try:
         conn = get_db_connection()
@@ -240,14 +250,25 @@ def get_session_messages(session_id: str, owner_id: str) -> list:
         cursor.execute("SELECT 1 FROM sessions WHERE session_id = ? AND owner_id = ?;", (session_id, owner_id))
         if not cursor.fetchone():
             return []
-            
-        cursor.execute('''
-        SELECT id, session_id, role, content, sql_query, query_result_json, timestamp 
-        FROM messages 
-        WHERE session_id = ? 
-        ORDER BY timestamp ASC;
-        ''', (session_id,))
-        rows = cursor.fetchall()
+
+        if limit is not None:
+            cursor.execute('''
+            SELECT id, session_id, role, content, sql_query, query_result_json, timestamp
+            FROM messages
+            WHERE session_id = ?
+            ORDER BY timestamp DESC
+            LIMIT ?;
+            ''', (session_id, limit))
+            rows = list(reversed(cursor.fetchall()))
+        else:
+            cursor.execute('''
+            SELECT id, session_id, role, content, sql_query, query_result_json, timestamp 
+            FROM messages 
+            WHERE session_id = ? 
+            ORDER BY timestamp ASC;
+            ''', (session_id,))
+            rows = cursor.fetchall()
+
         columns = [desc[0] for desc in cursor.description]
         return [dict(zip(columns, row)) for row in rows]
     except Exception as e:
@@ -258,7 +279,10 @@ def get_session_messages(session_id: str, owner_id: str) -> list:
             conn.close()
 
 def delete_customer(customer_id: int):
-    """Deletes a customer and purges all traces of their name/PII from chat logs & history (GDPR)"""
+    """Deletes a customer and purges all traces of their name/PII from chat logs &
+    history (GDPR). Returns a dict describing whether the erasure/scrub fully
+    succeeded, so callers (and operators) can tell when a row was not fully
+    scrubbed instead of it silently looking like a clean success."""
     conn = None
     try:
         conn = get_db_connection()
@@ -268,7 +292,7 @@ def delete_customer(customer_id: int):
         cursor.execute("SELECT name FROM customers WHERE customer_id = ?;", (customer_id,))
         row = cursor.fetchone()
         if not row:
-            return
+            return {"status": "not_found", "customer_id": customer_id}
         customer_name = row[0]
         
         # 2. Enforce foreign keys and delete the customer (this cascades to orders)
@@ -278,6 +302,7 @@ def delete_customer(customer_id: int):
         # 3. Scrub from messages table (content and query_result_json columns)
         cursor.execute("SELECT id, content, query_result_json FROM messages;")
         messages_rows = cursor.fetchall()
+        unscrubbed_message_ids = []
         for m_id, content, query_result_json in messages_rows:
             updated_json = None
             updated_content = content
@@ -294,8 +319,17 @@ def delete_customer(customer_id: int):
                                      modified = True
                     if modified:
                         updated_json = json.dumps(data)
-                except Exception:
-                    pass
+                except Exception as e:
+                    # Don't silently swallow this: a row that fails to parse
+                    # still may contain PII and was NOT scrubbed. Log it (by
+                    # message id only, never the content) and record it so the
+                    # caller can surface a partial-failure result.
+                    logger.warning(
+                        f"GDPR erasure for customer_id={customer_id}: failed to parse "
+                        f"query_result_json for message id={m_id}; it may still contain "
+                        f"unredacted PII: {e}"
+                    )
+                    unscrubbed_message_ids.append(m_id)
                     
             if customer_name in content:
                 updated_content = content.replace(customer_name, "[REDACTED]")
@@ -326,10 +360,21 @@ def delete_customer(customer_id: int):
                 )
                 
         conn.commit()
+
+        if unscrubbed_message_ids:
+            logger.warning(
+                f"GDPR erasure for customer_id={customer_id} completed with partial PII "
+                f"scrub failures in message ids: {unscrubbed_message_ids}"
+            )
+            return {
+                "status": "partial",
+                "customer_id": customer_id,
+                "unscrubbed_message_ids": unscrubbed_message_ids
+            }
+        return {"status": "success", "customer_id": customer_id}
     except Exception as e:
         print(f"Error during customer erasure: {e}")
         raise e
     finally:
         if conn:
             conn.close()
-
